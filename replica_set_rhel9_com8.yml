@@ -1,0 +1,115 @@
+---
+- name: Install and configure MongoDB 8 with replica set
+  hosts: all
+  become: yes
+  vars:
+    repl_set_name: "Replica_set"
+    mongo_port: 27018
+    mongo_members:
+      - "10.161.119.96:27018"
+      - "10.161.119.97:27018"
+      - "10.161.119.98:27018"
+
+  tasks:
+    - name: Add MongoDB GPG key
+      rpm_key:
+        state: present
+        key: https://www.mongodb.org/static/pgp/server-8.0.asc
+
+    - name: Create MongoDB repository file
+      copy:
+        dest: /etc/yum.repos.d/mongodb-org-8.0.repo
+        content: |
+          [mongodb-org-8.0]
+          name=MongoDB Repository
+          baseurl=https://repo.mongodb.org/yum/redhat/9/mongodb-org/8.0/x86_64/
+          gpgcheck=1
+          enabled=1
+          gpgkey=https://www.mongodb.org/static/pgp/server-8.0.asc
+
+    - name: Install MongoDB packages
+      yum:
+        name: mongodb-org
+        state: present
+
+    - name: Update MongoDB port in mongod.conf
+      lineinfile:
+        path: /etc/mongod.conf
+        regexp: '^\s*port:.*'
+        line: "  port: {{ mongo_port }}"
+        insertafter: '^net:'
+
+    - name: Update bindIp to 0.0.0.0 in mongod.conf
+      lineinfile:
+        path: /etc/mongod.conf
+        regexp: '^  bindIp:'
+        line: '  bindIp: 0.0.0.0'
+        insertafter: '^net:'
+
+    - name: Add replication section with replSetName
+      blockinfile:
+        path: /etc/mongod.conf
+        marker: "# {mark} ANSIBLE MANAGED BLOCK"
+        block: |
+          replication:
+            replSetName: "{{ repl_set_name }}"
+        insertafter: '^#replication:'
+
+    - name: Restart MongoDB service
+      systemd:
+        name: mongod
+        state: restarted
+        enabled: yes
+
+    - name: Wait for MongoDB to be ready
+      wait_for:
+        host: "{{ inventory_hostname }}"
+        port: "{{ mongo_port }}"
+        delay: 5
+        timeout: 60
+
+    - name: Download get-pip.py
+      get_url:
+        url: https://bootstrap.pypa.io/get-pip.py
+        dest: /tmp/get-pip.py
+
+    - name: Install pip using get-pip.py
+      command: python3 /tmp/get-pip.py
+
+    - name: Install pymongo (required for replicaset module)
+      pip:
+        name: pymongo
+        executable: pip3
+
+    - name: Initiate replica set using mongosh
+      shell: |
+        mongosh --port {{ mongo_port }} --eval '
+          rs.initiate({
+            _id: "{{ repl_set_name }}",
+            members: [
+              { _id: 0, host: "10.161.119.96:{{ mongo_port }}" },
+              { _id: 1, host: "10.161.119.97:{{ mongo_port }}" },
+              { _id: 2, host: "10.161.119.98:{{ mongo_port }}" }
+            ]
+          })
+        '
+      when: inventory_hostname == "10.161.119.96"
+      register: rs_initiate
+      failed_when: "'already initialized' not in rs_initiate.stderr and rs_initiate.rc != 0"
+
+
+    - name: Get mongod service status
+      shell: systemctl status mongod.service
+      register: mongod_status
+
+    - name: Display mongod service status
+      debug:
+        var: mongod_status.stdout_lines
+
+    - name: Get mongod version
+      shell: mongod --version
+      register: mongod_version
+
+    - name: Display mongod version
+      debug:
+        var: mongod_version.stdout_lines
